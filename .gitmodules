@@ -1,0 +1,3 @@
+[submodule "third_party/silhouette-card-maker"]
+	path = third_party/silhouette-card-maker
+	url = https://github.com/Alan-Cha/silhouette-card-maker
