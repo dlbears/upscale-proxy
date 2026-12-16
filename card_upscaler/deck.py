@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from card_upscaler.prism import PrismFile, load_prism, mark_directory
 from card_upscaler.upscale import DEFAULT_DPI, IMAGE_SUFFIXES, upscale_folder
 
 # Highest concurrency that still improves throughput on the machine this
@@ -304,8 +305,14 @@ def run_deck(
     deck_format: str | None = None,
     jobs: int | None = None,
     work: Path | None = None,
+    prism: Path | None = None,
 ) -> int:
-    """Fetch, upscale at quality max, and write the PDF. Returns 0."""
+    """Fetch, upscale at quality max, and write the PDF. Returns 0.
+
+    ``prism`` is a PRISM JSON export. After the upscale, cards that export
+    names are painted with its stripes. The fetch folder and any upscale
+    directory outside this command's work folder are left alone.
+    """
     source = resolve_deck(deck, deck_format)
     output_path = Path(output).expanduser().resolve()
     if output_path.suffix.lower() != ".pdf":
@@ -315,6 +322,9 @@ def run_deck(
     worker_jobs = DEFAULT_DECK_JOBS if jobs is None else jobs
     if worker_jobs < 1:
         raise ValueError("--jobs must be at least 1")
+
+    # Validate before fetch.py's image folders are cleared.
+    prism_path, prism_file = _load_prism(prism)
 
     root = submodule_root()
     fetch_py = root / "plugins" / "mtg" / "fetch.py"
@@ -357,6 +367,11 @@ def run_deck(
         else:
             double_out.mkdir(parents=True, exist_ok=True)
 
+        marked = 0
+        if prism_file is not None:
+            marked += mark_directory(front_out, prism_file)
+            marked += mark_directory(double_out, prism_file)
+
         pdf_command = build_pdf_command(
             sys.executable,
             pdf_py,
@@ -375,12 +390,24 @@ def run_deck(
         elif cleanup and not succeeded:
             print(f"left intermediate images in {work_dir}", file=sys.stderr)
 
+    prism_note = ""
+    if prism_file is not None and prism_path is not None:
+        prism_note = f", prism {prism_path.name} ({marked} marked)"
     print(
         f"Wrote {output_path} "
         f"(letter / standard / {PDF_TEMPLATE}, registration {PDF_REGISTRATION}, "
-        f"{PDF_PPI} DPI, quality max, jobs {worker_jobs})"
+        f"{PDF_PPI} DPI, quality max, jobs {worker_jobs}{prism_note})"
     )
     return 0
+
+
+def _load_prism(prism: Path | None) -> tuple[Path | None, PrismFile | None]:
+    if prism is None:
+        return None, None
+    prism_path = Path(prism).expanduser()
+    if not prism_path.is_file():
+        raise FileNotFoundError(f"PRISM file not found: {prism_path}")
+    return prism_path, load_prism(prism_path)
 
 
 def _upscale_dir(source: Path, dest: Path, jobs: int) -> None:

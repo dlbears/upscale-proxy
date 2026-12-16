@@ -31,12 +31,13 @@ def test_jobs_default_is_the_measured_m4_max_peak():
 def test_cli_accepts_a_local_deck_and_a_url(monkeypatch, tmp_path):
     seen = {}
 
-    def fake(deck, output, deck_format=None, jobs=None, work=None):
+    def fake(deck, output, deck_format=None, jobs=None, work=None, prism=None):
         seen["deck"] = deck
         seen["output"] = output
         seen["format"] = deck_format
         seen["jobs"] = jobs
         seen["work"] = work
+        seen["prism"] = prism
         return 0
 
     monkeypatch.setattr("card_upscaler.cli.run_deck", fake)
@@ -49,6 +50,7 @@ def test_cli_accepts_a_local_deck_and_a_url(monkeypatch, tmp_path):
     assert seen["output"] == pdf
     assert seen["format"] is None
     assert seen["jobs"] is None
+    assert seen["prism"] is None
 
     url = "https://www.moxfield.com/decks/example"
     assert main(["deck", "--deck", url, "--output", str(pdf), "--jobs", "6"]) == 0

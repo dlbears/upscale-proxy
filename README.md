@@ -42,7 +42,32 @@ git submodule update --init
 python -m pip install -e ".[deck]"
 python -m card_upscaler deck --deck deck.txt --output proxies.pdf
 python -m card_upscaler deck --deck https://www.moxfield.com/decks/example --output proxies.pdf
+python -m card_upscaler deck --deck deck.txt --output proxies.pdf --prism prism.json
 ```
+
+`--prism` is a [PRISM](https://prismmtg.com) JSON export (`{"prism": {"cards": [...]}}`).
+After the upscale, each name in `prism.cards` is painted with that entry's
+`stripes`, including every copy `fetch.py` wrote (`1Lightning Bolt1.png` and
+`1Lightning Bolt2.png` are both Lightning Bolt). `position` 1–24 is the
+corner's Side A edge and 25–48 is the other edge. `color` is hex.
+`markType` `stripe` is a bar and `dot` is a circle inset from that same edge;
+`membership` is not drawn. The corner is `preferences.stripeStartCorner`
+(default `top-right`). A navy proxy hole is added when the file sets both
+`useProxies` and `useProxyMarks`. A white pool hole is added when
+`usePoolMarks` is on and the card sits in exactly one quantity tier across
+more than one deck (a split group counts as one deck). Cards the file does
+not name are not rewritten.
+
+The site paints on a MakePlayingCards full-bleed image, 69.09×93.98 mm,
+about 3264×4440 px at 1200 DPI. A stripe runs from that outer edge through
+the 3.05 mm bleed and 4 mm onto the 63×88 mm face. This command builds that
+canvas (3264×4442 for a 2976×4160 face; the extra rows are the upscaler's
+4160 px height, where a true 88 mm face would be 4157 px and the canvas
+3264×4439) and paints there. `create_pdf.py` scales its input to the cut
+slot, so the file it reads is the cut face of that canvas, still 2976×4160.
+The 4 mm of each stripe on the face stays flush with the edge, and the
+sheet's own bleed continues that edge color. The bleed portion of the stripe
+stays outside the cut.
 
 `plugins/mtg/fetch.py` downloads Scryfall `version=png` (the largest image
 that API publishes) into the submodule's `game/front` and `game/double_sided`.
