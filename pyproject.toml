@@ -15,6 +15,18 @@ card-upscaler = "card_upscaler.cli:console_main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# Runtime imports of silhouette-card-maker's fetch.py and create_pdf.py.
+# pywinauto, pyautogui, ezdxf, and pypdfium2 are not required for this path.
+deck = [
+    "click==8.5.1",
+    "cloudscraper==1.2.71",
+    "filetype==1.2.0",
+    "matplotlib==3.11.2",
+    "mtg_parser==0.0.1a61",
+    "natsort==8.4.0",
+    "pydantic==2.14.4",
+    "requests==2.34.2",
+]
 
 [tool.setuptools.packages.find]
 include = ["card_upscaler*"]

@@ -35,7 +35,8 @@ def test_detect_platform():
     assert detect_platform("darwin", "aarch64") == "macos-arm64"
     assert detect_platform("darwin", "x86_64") == "macos-x64"
     assert detect_platform("win32", "amd64") == "windows"
-    assert detect_platform() == "linux-x64"
+    # The no-argument call follows this machine. The matrix above is the contract.
+    assert detect_platform() in {"macos-arm64", "macos-x64", "linux-x64", "windows"}
     with pytest.raises(UnsupportedPlatform):
         detect_platform("linux", "aarch64")
 

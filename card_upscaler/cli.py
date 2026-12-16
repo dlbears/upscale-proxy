@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import card_upscaler.engine as engine
+from card_upscaler.deck import DECK_FORMATS, DEFAULT_DECK_JOBS, run_deck
 from card_upscaler.upscale import DEFAULT_DPI, upscale_folder
 
 
@@ -77,6 +78,49 @@ def build_parser() -> argparse.ArgumentParser:
         "setup",
         help="Download the ncnn binary and model files into the user cache.",
     )
+
+    deck = subcommands.add_parser(
+        "deck",
+        help="Fetch a deck, upscale it, and write a US Letter PDF.",
+        description=(
+            "Read a local deck list or an https URL, fetch the largest Scryfall "
+            "PNGs with silhouette-card-maker plugins/mtg/fetch.py, upscale at "
+            "quality max, and write a US Letter PDF. The sheet is letter / "
+            "standard / borderless (template letter-standard-borderless-v2, "
+            "3×3) with 4 registration marks at 1200 DPI."
+        ),
+    )
+    deck.add_argument(
+        "--deck",
+        required=True,
+        help="Deck list text file, or an https URL to a supported deck site.",
+    )
+    deck.add_argument("--output", required=True, type=Path, help="PDF to write.")
+    deck.add_argument(
+        "--format",
+        default=None,
+        choices=DECK_FORMATS,
+        help=(
+            "Deck list format passed to fetch.py. "
+            "Default: detect from the file. An https URL always uses url."
+        ),
+    )
+    deck.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help=(
+            f"Parallel upscale processes. Default: {DEFAULT_DECK_JOBS} "
+            "(throughput peak on an M4 Max with 128 GB; 8 and above still run "
+            "and get slower). Quality stays max."
+        ),
+    )
+    deck.add_argument(
+        "--work",
+        type=Path,
+        default=None,
+        help="Keep fetched and upscaled images in this directory. Default: a temporary directory removed after the PDF is written.",
+    )
     return parser
 
 
@@ -86,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "setup":
             return _setup()
+        if args.command == "deck":
+            return _deck(args)
         return _upscale(args)
     except (ValueError, RuntimeError, FileNotFoundError, OSError, engine.UnsupportedPlatform) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -104,6 +150,16 @@ def _setup() -> int:
     else:
         print(f"Already installed in {location}")
     return 0
+
+
+def _deck(args: argparse.Namespace) -> int:
+    return run_deck(
+        args.deck,
+        args.output,
+        deck_format=args.format,
+        jobs=args.jobs,
+        work=args.work,
+    )
 
 
 def _upscale(args: argparse.Namespace) -> int:
