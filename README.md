@@ -42,7 +42,50 @@ git submodule update --init
 python -m pip install -e ".[deck]"
 python -m card_upscaler deck --deck deck.txt --output proxies.pdf
 python -m card_upscaler deck --deck https://www.moxfield.com/decks/example --output proxies.pdf
+python -m card_upscaler deck --deck deck.txt --output proxies.pdf --prism prism.json --work ./deck-work
 ```
+
+`--prism` is a [PRISM](https://prismmtg.com) JSON export (`{"prism": {"cards": [...]}}`).
+Each name in `prism.cards` is painted with that entry's `stripes`, including
+every copy `fetch.py` wrote (`1Lightning Bolt1.png` and `1Lightning Bolt2.png`
+are both Lightning Bolt). `position` 1–24 is the corner's Side A edge and
+25–48 is the other edge. `color` is hex. `markType` `stripe` is a bar and
+`dot` is a circle inset from that same edge; `membership` is not drawn. The
+corner is `preferences.stripeStartCorner` (default `top-right`). A navy proxy
+hole is added when the file sets both `useProxies` and `useProxyMarks`. A
+white pool hole is added when `usePoolMarks` is on and the card sits in
+exactly one quantity tier across more than one deck (a split group counts as
+one deck).
+
+Pass `--work` so the unmarked upscales survive the run. They are the source
+cache, and the painted images are a separate directory the PDF is built from:
+
+| Path | What it holds |
+| --- | --- |
+| `deck-work/source/front` | Unmarked upscaled fronts. Not rewritten when marks change. |
+| `deck-work/source/double_sided` | Unmarked upscaled double-sided faces. |
+| `deck-work/source/deck.json` | Which deck those upscales belong to. |
+| `deck-work/marked/front` | Fronts with PRISM marks. This is what the PDF reads. |
+| `deck-work/marked/double_sided` | Double-sided faces with marks. |
+
+Cards the file does not name are copied into `marked/` with no stripes. The
+files in `source/` stay the plain upscale. Run the same command again after
+editing the PRISM JSON and only the marks are painted again; fetch and
+upscale are skipped. Editing the local deck list changes `deck.json`'s hash,
+so that run fetches again. A URL is reused for as long as the URL is the
+same. Omit `--work` and the split still happens, inside a temporary directory
+that is removed after the PDF, so there is no cache to repaint from.
+
+The site paints on a MakePlayingCards full-bleed image, 69.09×93.98 mm,
+about 3264×4440 px at 1200 DPI. A stripe runs from that outer edge through
+the 3.05 mm bleed and 4 mm onto the 63×88 mm face. This command builds that
+canvas (3264×4442 for a 2976×4160 face; the extra rows are the upscaler's
+4160 px height, where a true 88 mm face would be 4157 px and the canvas
+3264×4439) and paints there. `create_pdf.py` scales its input to the cut
+slot, so the file it reads is the cut face of that canvas, still 2976×4160.
+The 4 mm of each stripe on the face stays flush with the edge, and the
+sheet's own bleed continues that edge color. The bleed portion of the stripe
+stays outside the cut.
 
 `plugins/mtg/fetch.py` downloads Scryfall `version=png` (the largest image
 that API publishes) into the submodule's `game/front` and `game/double_sided`.
