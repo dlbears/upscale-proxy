@@ -20,6 +20,7 @@ from card_upscaler.prism import (
     layout_for_face,
     load_prism,
     mark_directory,
+    paint_directory,
     normalize_card_name,
     render_for_print,
     render_full_bleed,
@@ -261,6 +262,31 @@ def test_directory_marks_copies_and_leaves_unnamed_files(tmp_path):
     assert (outside / "1Lightning Bolt1.png").read_bytes() == untouched
 
 
+def test_paint_directory_leaves_the_source_upscales(tmp_path):
+    source = tmp_path / "source"
+    marked = tmp_path / "marked"
+    source.mkdir()
+    _face(120, 168).save(source / "1Lightning Bolt1.png")
+    _face(120, 168).save(source / "2Island1.png")
+    bolt = (source / "1Lightning Bolt1.png").read_bytes()
+    island = (source / "2Island1.png").read_bytes()
+    prism = load_prism(_prism(tmp_path, [{"name": "Lightning Bolt", "stripes": [_stripe(1, "#FF0000")]}]))
+
+    assert paint_directory(source, marked, prism) == 1
+    assert (source / "1Lightning Bolt1.png").read_bytes() == bolt
+    assert (marked / "2Island1.png").read_bytes() == island
+    layout = layout_for_face(120, 168)
+    row = _stripe_row(layout, 1) - layout.paste_top
+    with Image.open(marked / "1Lightning Bolt1.png") as image:
+        assert image.getpixel((119, row)) == RED
+
+    green = load_prism(_prism(tmp_path, [{"name": "Lightning Bolt", "stripes": [_stripe(1, "#00FF00")]}]))
+    assert paint_directory(source, marked, green) == 1
+    assert (source / "1Lightning Bolt1.png").read_bytes() == bolt
+    with Image.open(marked / "1Lightning Bolt1.png") as image:
+        assert image.getpixel((119, row)) == GREEN
+
+
 def test_missing_prism_fails_before_fetch_clears_images(monkeypatch, tmp_path):
     root = tmp_path / "silhouette"
     front = root / "game" / "front"
@@ -300,16 +326,22 @@ def test_cli_passes_prism_and_run_deck_marks_the_pdf_inputs(monkeypatch, tmp_pat
     pdf_py.write_text("raise SystemExit(0)\n", encoding="utf-8")
     monkeypatch.setattr("card_upscaler.deck.submodule_root", lambda: root)
 
+    calls = {"fetch": 0, "upscale": 0, "pdf_front": None}
+
     def fake_subprocess(command, **kwargs):
         if command[1] == str(fetch_py):
+            calls["fetch"] += 1
             Image.new("RGB", (8, 8), FACE).save(front / "1Lightning Bolt1.png")
             Image.new("RGB", (8, 8), FACE).save(front / "2Island1.png")
             Image.new("RGB", (8, 8), FACE).save(double / "1Lightning Bolt1.png")
+        if "--front_dir_path" in command:
+            calls["pdf_front"] = command[command.index("--front_dir_path") + 1]
         if "--output_path" in command:
             Path(command[command.index("--output_path") + 1]).write_bytes(b"%PDF-1.4\n")
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     def fake_upscale(src, dest, **kwargs):
+        calls["upscale"] += 1
         dest = Path(dest)
         dest.mkdir(parents=True, exist_ok=True)
         for image in Path(src).iterdir():
@@ -326,18 +358,38 @@ def test_cli_passes_prism_and_run_deck_marks_the_pdf_inputs(monkeypatch, tmp_pat
     fetched = front / "1Lightning Bolt1.png"
     assert run_deck(str(deck), tmp_path / "proxies.pdf", prism=path_for(tmp_path), work=work) == 0
     assert fetched.stat().st_size < 1000
+    assert calls == {"fetch": 1, "upscale": 2, "pdf_front": str(work / "marked" / "front")}
     layout = layout_for_face(630, 880)
     row = _stripe_row(layout, 1) - layout.paste_top
-    with Image.open(work / "front" / "1Lightning Bolt1.png") as image:
+    source_bolt = work / "source" / "front" / "1Lightning Bolt1.png"
+    with Image.open(source_bolt) as image:
+        assert image.size == (630, 880)
+        assert image.getpixel((629, row)) == FACE
+    source_bytes = source_bolt.read_bytes()
+    with Image.open(work / "marked" / "front" / "1Lightning Bolt1.png") as image:
         assert image.size == (630, 880)
         assert image.getpixel((629, row)) == RED
-    with Image.open(work / "double_sided" / "1Lightning Bolt1.png") as image:
+    with Image.open(work / "marked" / "double_sided" / "1Lightning Bolt1.png") as image:
         assert image.getpixel((629, row)) == RED
-    island = (work / "front" / "2Island1.png").read_bytes()
-    # Rewriting would change the bytes; an unmarked card is the plain upscale.
     plain = tmp_path / "plain.png"
     _face(630, 880).save(plain, dpi=(1200, 1200))
-    assert island == plain.read_bytes()
+    assert (work / "source" / "front" / "2Island1.png").read_bytes() == plain.read_bytes()
+    assert (work / "marked" / "front" / "2Island1.png").read_bytes() == plain.read_bytes()
+
+    Image.new("RGB", (4, 4), "blue").save(front / "sentinel.png")
+    green = _prism(tmp_path, [{"name": "Lightning Bolt", "stripes": [_stripe(1, "#00FF00")]}])
+    assert run_deck(str(deck), tmp_path / "proxies.pdf", prism=green, work=work) == 0
+    assert calls["fetch"] == 1
+    assert calls["upscale"] == 2
+    assert (front / "sentinel.png").is_file()
+    assert source_bolt.read_bytes() == source_bytes
+    with Image.open(work / "marked" / "front" / "1Lightning Bolt1.png") as image:
+        assert image.getpixel((629, row)) == GREEN
+
+    deck.write_text("Lightning Bolt\nIsland\nSol Ring\n", encoding="utf-8")
+    assert run_deck(str(deck), tmp_path / "proxies.pdf", prism=green, work=work) == 0
+    assert calls["fetch"] == 2
+    assert not (front / "sentinel.png").exists()
 
 
 def path_for(tmp_path: Path) -> Path:
@@ -359,3 +411,4 @@ def test_module_help_mentions_prism():
         text=True,
     )
     assert "--prism" in completed.stdout
+    assert "source" in completed.stdout

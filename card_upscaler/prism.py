@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -319,6 +320,41 @@ def render_for_print(image: Image.Image, card: PrismCard, prism: PrismFile) -> I
             layout.paste_top + image.height,
         )
     )
+
+
+def paint_directory(source: Path, destination: Path, prism: PrismFile) -> int:
+    """Paint ``source`` into ``destination``. ``source`` is not modified.
+
+    Cards the export names are written with marks. Every other image is
+    copied unchanged, so the PDF still contains the whole deck. Returns how
+    many images were painted.
+    """
+    source = Path(source)
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in destination.iterdir():
+        if path.is_file() and not path.name.startswith(".") and path.suffix.lower() in IMAGE_SUFFIXES:
+            path.unlink()
+    if not source.is_dir():
+        return 0
+    marked = 0
+    for path in sorted(source.iterdir()):
+        if not path.is_file() or path.name.startswith("."):
+            continue
+        if path.suffix.lower() not in IMAGE_SUFFIXES:
+            continue
+        target = destination / path.name
+        card = prism.card_for_filename(path.name)
+        if card is None or not prism.paints(card):
+            shutil.copy2(path, target)
+            continue
+        with Image.open(path) as opened:
+            image = ImageOps.exif_transpose(opened)
+            image.load()
+            dpi = _dpi(opened)
+        save_png(render_for_print(image, card, prism), target, dpi)
+        marked += 1
+    return marked
 
 
 def mark_directory(folder: Path, prism: PrismFile) -> int:

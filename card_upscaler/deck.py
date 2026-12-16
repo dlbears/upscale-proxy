@@ -23,6 +23,7 @@ The PDF is ``create_pdf.py`` with the flags that select a real layout:
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -36,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from card_upscaler.prism import PrismFile, load_prism, mark_directory
+from card_upscaler.prism import PrismFile, load_prism, paint_directory
 from card_upscaler.upscale import DEFAULT_DPI, IMAGE_SUFFIXES, upscale_folder
 
 # Highest concurrency that still improves throughput on the machine this
@@ -309,9 +310,10 @@ def run_deck(
 ) -> int:
     """Fetch, upscale at quality max, and write the PDF. Returns 0.
 
-    ``prism`` is a PRISM JSON export. After the upscale, cards that export
-    names are painted with its stripes. The fetch folder and any upscale
-    directory outside this command's work folder are left alone.
+    ``prism`` is a PRISM JSON export. Upscaled cards stay in
+    ``<work>/source`` and the painted copies go in ``<work>/marked``. A later
+    run with the same deck and that source directory skips fetch and upscale
+    and only repaints. The fetch folder is left alone on that path.
     """
     source = resolve_deck(deck, deck_format)
     output_path = Path(output).expanduser().resolve()
@@ -334,8 +336,6 @@ def run_deck(
 
     front_src = root / "game" / "front"
     double_src = root / "game" / "double_sided"
-    _clear_images(front_src)
-    _clear_images(double_src)
 
     cleanup = False
     if work is None:
@@ -346,31 +346,40 @@ def run_deck(
         work_dir.mkdir(parents=True, exist_ok=True)
 
     succeeded = False
+    marked = 0
+    reused = False
     try:
-        fetch_command = build_fetch_command(sys.executable, fetch_py, source)
-        _run(fetch_command, root)
-        if not _image_files(front_src):
-            raise RuntimeError(
-                f"fetch wrote no card images to {front_src}. "
-                "The deck list may be private, empty, or in a different format."
-            )
-
-        front_out = work_dir / "front"
-        double_out = work_dir / "double_sided"
         # game/back is the project's shared card back. Leave whatever image
         # is already there; an empty directory means fronts only.
         back_src = root / "game" / "back"
         back_src.mkdir(parents=True, exist_ok=True)
-        _upscale_dir(front_src, front_out, worker_jobs)
-        if _image_files(double_src):
-            _upscale_dir(double_src, double_out, worker_jobs)
-        else:
-            double_out.mkdir(parents=True, exist_ok=True)
-
-        marked = 0
         if prism_file is not None:
-            marked += mark_directory(front_out, prism_file)
-            marked += mark_directory(double_out, prism_file)
+            front_out, double_out, marked, reused = _prism_sheets(
+                work_dir,
+                source,
+                prism_file,
+                root,
+                fetch_py,
+                front_src,
+                double_src,
+                worker_jobs,
+            )
+        else:
+            _clear_images(front_src)
+            _clear_images(double_src)
+            front_out = work_dir / "front"
+            double_out = work_dir / "double_sided"
+            _fetch_and_upscale(
+                root,
+                fetch_py,
+                source,
+                front_src,
+                double_src,
+                front_out,
+                double_out,
+                worker_jobs,
+                replace_dest=False,
+            )
 
         pdf_command = build_pdf_command(
             sys.executable,
@@ -392,7 +401,8 @@ def run_deck(
 
     prism_note = ""
     if prism_file is not None and prism_path is not None:
-        prism_note = f", prism {prism_path.name} ({marked} marked)"
+        how = "repainted from cached upscales" if reused else "upscaled, then marked"
+        prism_note = f", prism {prism_path.name} ({marked} marked, {how})"
     print(
         f"Wrote {output_path} "
         f"(letter / standard / {PDF_TEMPLATE}, registration {PDF_REGISTRATION}, "
@@ -408,6 +418,111 @@ def _load_prism(prism: Path | None) -> tuple[Path | None, PrismFile | None]:
     if not prism_path.is_file():
         raise FileNotFoundError(f"PRISM file not found: {prism_path}")
     return prism_path, load_prism(prism_path)
+
+
+def _prism_sheets(
+    work_dir: Path,
+    deck_source: DeckSource,
+    prism_file: PrismFile,
+    root: Path,
+    fetch_py: Path,
+    front_src: Path,
+    double_src: Path,
+    jobs: int,
+) -> tuple[Path, Path, int, bool]:
+    """Return the marked front dir, marked double-sided dir, paint count, and whether sources were reused.
+
+    Unmarked upscales live in ``work/source``. Painted images live in
+    ``work/marked`` and are what ``create_pdf.py`` reads. A matching
+    ``work/source/deck.json`` plus front images means this deck was already
+    upscaled, so fetch and upscale are skipped and the marks are painted again
+    from those files.
+    """
+    source_root = work_dir / "source"
+    source_front = source_root / "front"
+    source_double = source_root / "double_sided"
+    marked_front = work_dir / "marked" / "front"
+    marked_double = work_dir / "marked" / "double_sided"
+    stamp = _deck_stamp(deck_source)
+    reused = _source_cache_ready(source_root, stamp)
+    if reused:
+        print(f"Reusing upscaled sources in {source_front}")
+    else:
+        _clear_images(front_src)
+        _clear_images(double_src)
+        _fetch_and_upscale(
+            root,
+            fetch_py,
+            deck_source,
+            front_src,
+            double_src,
+            source_front,
+            source_double,
+            jobs,
+            replace_dest=True,
+        )
+        _write_stamp(source_root / "deck.json", stamp)
+        print(f"Upscaled sources in {source_front}")
+    painted = paint_directory(source_front, marked_front, prism_file)
+    painted += paint_directory(source_double, marked_double, prism_file)
+    print(f"Marked images in {marked_front}")
+    return marked_front, marked_double, painted, reused
+
+
+def _fetch_and_upscale(
+    root: Path,
+    fetch_py: Path,
+    deck_source: DeckSource,
+    front_src: Path,
+    double_src: Path,
+    front_dest: Path,
+    double_dest: Path,
+    jobs: int,
+    *,
+    replace_dest: bool,
+) -> None:
+    _run(build_fetch_command(sys.executable, fetch_py, deck_source), root)
+    if not _image_files(front_src):
+        raise RuntimeError(
+            f"fetch wrote no card images to {front_src}. "
+            "The deck list may be private, empty, or in a different format."
+        )
+    if replace_dest:
+        _clear_images(front_dest)
+        _clear_images(double_dest)
+    _upscale_dir(front_src, front_dest, jobs)
+    if _image_files(double_src):
+        _upscale_dir(double_src, double_dest, jobs)
+    else:
+        double_dest.mkdir(parents=True, exist_ok=True)
+
+
+def _deck_stamp(deck_source: DeckSource) -> dict[str, str]:
+    """Identity of the deck whose upscales are cached.
+
+    A local list includes a content hash, so editing the file fetches again.
+    A URL is the URL itself.
+    """
+    stamp = {"format": deck_source.format, "location": deck_source.location}
+    if deck_source.format != "url":
+        stamp["sha256"] = hashlib.sha256(Path(deck_source.location).read_bytes()).hexdigest()
+    return stamp
+
+
+def _source_cache_ready(source_root: Path, stamp: dict[str, str]) -> bool:
+    stamp_path = source_root / "deck.json"
+    if not stamp_path.is_file() or not _image_files(source_root / "front"):
+        return False
+    try:
+        saved = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return False
+    return saved == stamp
+
+
+def _write_stamp(path: Path, stamp: dict[str, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(stamp, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _upscale_dir(source: Path, dest: Path, jobs: int) -> None:

@@ -119,16 +119,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--work",
         type=Path,
         default=None,
-        help="Keep fetched and upscaled images in this directory. Default: a temporary directory removed after the PDF is written.",
+        help=(
+            "Directory for intermediate images. Default: a temporary directory "
+            "removed after the PDF is written. With --prism, unmarked upscales "
+            "stay in <work>/source and a later run with the same deck repaints "
+            "from those files without fetching or upscaling."
+        ),
     )
     deck.add_argument(
         "--prism",
         type=Path,
         default=None,
         help=(
-            "PRISM JSON export. After upscale, paint that file's stripes and "
-            "dots onto cards it names, including every copy. Cards it does not "
-            "name are left unmarked."
+            "PRISM JSON export. Paint its stripes into <work>/marked and leave "
+            "the upscales in <work>/source. The same deck and --work later "
+            "only repaints. Cards the file does not name are copied unmarked."
         ),
     )
     return parser
