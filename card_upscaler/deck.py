@@ -1,0 +1,596 @@
+"""Fetch a deck, upscale every card, and write a US Letter proxy PDF.
+
+The fetch and PDF steps are the silhouette-card-maker scripts, invoked the
+way that project expects. This module does not import them.
+
+Scryfall art comes from ``plugins/mtg/fetch.py``. That script requests
+``version=png`` (and ``image_uris['png']`` for meld results), which is the
+largest file Scryfall publishes. There is no flag to ask it for the small
+preview, and this command does not add one.
+
+The PDF is ``create_pdf.py`` with the flags that select a real layout:
+
+* ``--paper_size letter --card_size standard`` is the letter/standard family.
+  The default variant is version 6, template ``letter-standard-v6``,
+  2 rows by 4 columns.
+* The borderless variant is version 2, template
+  ``letter-standard-borderless-v2``, 3 rows by 3 columns. That cutting
+  template exists, so the PDF passes ``--borderless``.
+* Mark count is not a layout version. ``--registration 4`` is
+  ``Registration.FOUR`` (four corner marks). The script's default is 3.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+from card_upscaler.upscale import DEFAULT_DPI, IMAGE_SUFFIXES, upscale_folder
+
+# Highest concurrency that still improves throughput on the machine this
+# default was measured on: Apple M4 Max, 12 performance cores, 4 efficiency
+# cores, 40-core GPU, 128 GB unified memory.
+#
+# Sixteen 745×1040 PNGs (Scryfall PNG size), ``--quality max`` and
+# ``--model ultrasharp`` (the heavy automatic model, 32 MB of weights).
+# Each Vulkan process peaked near 440 MB RSS, so memory does not bind:
+# 16 processes were about 6.4 GB and all of them exited 0.
+#
+#   jobs  4: 53.7 s
+#   jobs  6: 53.5 s
+#   jobs  8: 62.1 s
+#   jobs 12: 66.7 s
+#   jobs 16: 78.1 s
+#
+# The single GPU saturates at 6 processes. 8 and above still run and get
+# slower. 6 is the highest count on that plateau.
+DEFAULT_DECK_JOBS = 6
+
+PDF_PAPER_SIZE = "letter"
+PDF_CARD_SIZE = "standard"
+PDF_REGISTRATION = "4"
+PDF_PPI = 1200
+PDF_BORDERLESS = True
+PDF_TEMPLATE = "letter-standard-borderless-v2"
+
+DECK_FORMATS = (
+    "archidekt",
+    "cubecobra_csv",
+    "deckstats",
+    "dek",
+    "moxfield",
+    "mpcfill_xml",
+    "mtga",
+    "mtgo",
+    "scryfall_json",
+    "simple",
+    "url",
+)
+
+_SECTIONS = {
+    "about",
+    "commander",
+    "commander:",
+    "companion",
+    "companion:",
+    "considering",
+    "deck",
+    "deck:",
+    "main",
+    "mainboard",
+    "maybeboard",
+    "maybeboard:",
+    "sideboard",
+    "sideboard:",
+}
+
+_ARCHIDEKT_RE = re.compile(r"^(\d+)x?\s+(.+?)\s+\((\w+)\)\s+([\w\-]+)")
+_MOXFIELD_RE = re.compile(r"^(\d+)x?\s+(.+?)\s+\((\w+)\)\s+(\S+)")
+_MTGA_RE = re.compile(r"^(\d+)x?\s+(.+?)\s+\((\w+)\)\s+(\d+)")
+_MTGA_FALLBACK_RE = re.compile(r"^(\d+)x?\s+(.+)$")
+_DECKSTATS_RE = re.compile(r"^(\d+)\s+(?:\[(\w+)?#([^\]]+)\]\s+)?(.+)$")
+_QTY_RE = re.compile(r"^(\d+)x?\s+\S")
+_FOIL_RE = re.compile(r"\*[A-Za-z]\*")
+
+
+@dataclass(frozen=True)
+class CardEntry:
+    quantity: int
+    name: str
+    set_code: str = ""
+    collector_number: str = ""
+
+
+@dataclass(frozen=True)
+class DeckSource:
+    """A deck list the fetch script can consume."""
+
+    location: str
+    format: str
+    cards: tuple[CardEntry, ...]
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def submodule_root() -> Path:
+    return repo_root() / "third_party" / "silhouette-card-maker"
+
+
+def fetch_script() -> Path:
+    return submodule_root() / "plugins" / "mtg" / "fetch.py"
+
+
+def create_pdf_script() -> Path:
+    return submodule_root() / "create_pdf.py"
+
+
+def is_deck_url(value: str) -> bool:
+    parsed = urllib.parse.urlparse(value.strip())
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def resolve_deck(deck: str, deck_format: str | None = None) -> DeckSource:
+    """Accept a local deck-list path or an http(s) URL."""
+    if deck_format is not None and deck_format not in DECK_FORMATS:
+        raise ValueError(
+            f"unknown deck format {deck_format!r}. "
+            f"Expected one of: {', '.join(DECK_FORMATS)}."
+        )
+    text_value = deck.strip()
+    if is_deck_url(text_value):
+        if deck_format not in (None, "url"):
+            raise ValueError("an https deck URL uses the url format")
+        return DeckSource(location=text_value, format="url", cards=())
+
+    path = Path(text_value).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"deck list not found: {path}")
+    text = _read_text(path)
+    chosen = deck_format or detect_deck_format(text)
+    if chosen == "url":
+        raise ValueError("the url format is for an https deck URL, not a local file")
+    cards = tuple(parse_deck_text(text, chosen))
+    if not cards:
+        raise ValueError(f"no cards found in {path} as {chosen}")
+    return DeckSource(location=str(path.resolve()), format=chosen, cards=cards)
+
+
+def detect_deck_format(text: str) -> str:
+    """Pick the fetch.py format name for a local deck list."""
+    stripped = text.lstrip("\ufeff").strip()
+    if not stripped:
+        raise ValueError("deck list is empty")
+    if stripped[0] == "{":
+        data = json.loads(stripped)
+        if isinstance(data, dict) and "entries" in data:
+            return "scryfall_json"
+        raise ValueError("JSON deck list is not Scryfall deck-builder JSON (missing entries)")
+    if stripped[0] == "<":
+        if "<fronts>" in stripped or "<backs>" in stripped:
+            return "mpcfill_xml"
+        if "<Deck" in stripped or "<Cards" in stripped:
+            return "dek"
+        raise ValueError("unrecognized XML deck list")
+    first = stripped.splitlines()[0].strip().lower()
+    if "collector number" in first and "name" in first:
+        return "cubecobra_csv"
+
+    lines = _content_lines(stripped)
+    cardish = [line for line in lines if line.lower() not in _SECTIONS and not line.startswith("//")]
+    if not cardish:
+        raise ValueError("deck list has no card lines")
+    # Deckstats section markers (`//Main`) or `[SET#collector]` lines.
+    if any(line.startswith("//") for line in lines) or any(re.search(r"\[\w*#", line) for line in cardish):
+        return "deckstats"
+    # Archidekt category tags `[Ramp]` or color marks `^Have,#37d67a^`.
+    if any(re.search(r"\[[^\]]+\]", line) or re.search(r"\^[^^]*\^", line) for line in cardish):
+        return "archidekt"
+
+    if all(_MOXFIELD_RE.match(line) for line in cardish):
+        if any(_FOIL_RE.search(line) for line in cardish):
+            return "moxfield"
+        collectors = []
+        for line in cardish:
+            match = _MOXFIELD_RE.match(line)
+            collectors.append(match.group(4) if match else "")
+        if any(not collector.isdigit() for collector in collectors):
+            return "moxfield"
+        return "mtga"
+    if any(_MTGA_RE.match(line) for line in cardish):
+        return "mtga"
+    if all(_QTY_RE.match(line) for line in cardish):
+        if any(re.match(r"^\d+x\s+", line) for line in cardish):
+            return "mtga"
+        return "mtgo"
+    if all(not _QTY_RE.match(line) for line in cardish):
+        return "simple"
+    raise ValueError("could not detect the deck list format; pass --format")
+
+
+def parse_deck_text(text: str, deck_format: str) -> list[CardEntry]:
+    """Parse a local deck list into card entries.
+
+    A URL is not parsed here. ``fetch.py`` with format ``url`` downloads it.
+    """
+    if deck_format not in DECK_FORMATS or deck_format == "url":
+        raise ValueError(f"cannot parse deck format {deck_format!r}")
+    if deck_format == "scryfall_json":
+        return _parse_scryfall_json(text)
+    if deck_format == "mpcfill_xml":
+        return _parse_mpcfill_xml(text)
+    if deck_format == "dek":
+        return _parse_dek(text)
+    if deck_format == "cubecobra_csv":
+        return _parse_cubecobra_csv(text)
+    parsers = {
+        "archidekt": _parse_archidekt_line,
+        "deckstats": _parse_deckstats_line,
+        "moxfield": _parse_moxfield_line,
+        "mtga": _parse_mtga_line,
+        "mtgo": _parse_mtgo_line,
+        "simple": _parse_simple_line,
+    }
+    cards: list[CardEntry] = []
+    for line in _content_lines(text):
+        if line.lower() in _SECTIONS or line.startswith("//"):
+            continue
+        parsed = parsers[deck_format](line)
+        if parsed is not None:
+            cards.append(parsed)
+    return cards
+
+
+def build_fetch_command(python: str, script: Path, source: DeckSource) -> list[str]:
+    """``fetch.py DECK_PATH FORMAT``, which is the plugin's real CLI.
+
+    For format ``url``, ``DECK_PATH`` is the URL itself. Otherwise it is a
+    local file. The script writes Scryfall PNGs into ``game/front``.
+    """
+    return [python, str(script), source.location, source.format]
+
+
+def build_pdf_command(
+    python: str,
+    script: Path,
+    *,
+    front: Path,
+    back: Path,
+    double_sided: Path,
+    output: Path,
+) -> list[str]:
+    """Flags for US Letter, the 3×3 borderless template, and 4 registration marks."""
+    command = [
+        python,
+        str(script),
+        "--front_dir_path",
+        str(front),
+        "--back_dir_path",
+        str(back),
+        "--double_sided_dir_path",
+        str(double_sided),
+        "--output_path",
+        str(output),
+        "--paper_size",
+        PDF_PAPER_SIZE,
+        "--card_size",
+        PDF_CARD_SIZE,
+        "--registration",
+        PDF_REGISTRATION,
+        "--ppi",
+        str(PDF_PPI),
+    ]
+    if PDF_BORDERLESS:
+        command.append("--borderless")
+    return command
+
+
+def run_deck(
+    deck: str,
+    output: Path,
+    *,
+    deck_format: str | None = None,
+    jobs: int | None = None,
+    work: Path | None = None,
+) -> int:
+    """Fetch, upscale at quality max, and write the PDF. Returns 0."""
+    source = resolve_deck(deck, deck_format)
+    output_path = Path(output).expanduser().resolve()
+    if output_path.suffix.lower() != ".pdf":
+        raise ValueError(f"output must be a .pdf path, got {output_path}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    worker_jobs = DEFAULT_DECK_JOBS if jobs is None else jobs
+    if worker_jobs < 1:
+        raise ValueError("--jobs must be at least 1")
+
+    root = submodule_root()
+    fetch_py = root / "plugins" / "mtg" / "fetch.py"
+    pdf_py = root / "create_pdf.py"
+    _require_script(fetch_py)
+    _require_script(pdf_py)
+
+    front_src = root / "game" / "front"
+    double_src = root / "game" / "double_sided"
+    _clear_images(front_src)
+    _clear_images(double_src)
+
+    cleanup = False
+    if work is None:
+        work_dir = Path(tempfile.mkdtemp(prefix="card-upscaler-deck-"))
+        cleanup = True
+    else:
+        work_dir = Path(work).expanduser().resolve()
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+    succeeded = False
+    try:
+        fetch_command = build_fetch_command(sys.executable, fetch_py, source)
+        _run(fetch_command, root)
+        if not _image_files(front_src):
+            raise RuntimeError(
+                f"fetch wrote no card images to {front_src}. "
+                "The deck list may be private, empty, or in a different format."
+            )
+
+        front_out = work_dir / "front"
+        double_out = work_dir / "double_sided"
+        # game/back is the project's shared card back. Leave whatever image
+        # is already there; an empty directory means fronts only.
+        back_src = root / "game" / "back"
+        back_src.mkdir(parents=True, exist_ok=True)
+        _upscale_dir(front_src, front_out, worker_jobs)
+        if _image_files(double_src):
+            _upscale_dir(double_src, double_out, worker_jobs)
+        else:
+            double_out.mkdir(parents=True, exist_ok=True)
+
+        pdf_command = build_pdf_command(
+            sys.executable,
+            pdf_py,
+            front=front_out,
+            back=back_src,
+            double_sided=double_out,
+            output=output_path,
+        )
+        _run(pdf_command, root)
+        if not output_path.is_file():
+            raise RuntimeError(f"create_pdf.py did not write {output_path}")
+        succeeded = True
+    finally:
+        if cleanup and succeeded:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        elif cleanup and not succeeded:
+            print(f"left intermediate images in {work_dir}", file=sys.stderr)
+
+    print(
+        f"Wrote {output_path} "
+        f"(letter / standard / {PDF_TEMPLATE}, registration {PDF_REGISTRATION}, "
+        f"{PDF_PPI} DPI, quality max, jobs {worker_jobs})"
+    )
+    return 0
+
+
+def _upscale_dir(source: Path, dest: Path, jobs: int) -> None:
+    results = upscale_folder(
+        source,
+        dest,
+        dpi=DEFAULT_DPI,
+        quality="max",
+        model=None,
+        passes=1,
+        jobs=jobs,
+    )
+    if not results:
+        raise RuntimeError(f"no images to upscale in {source}")
+    print(f"Upscaled {len(results)} image(s) to {dest}")
+
+
+def _run(command: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    completed = subprocess.run(
+        command,
+        cwd=str(cwd),
+        env=_subprocess_env(),
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    if completed.stdout:
+        print(completed.stdout, end="" if completed.stdout.endswith("\n") else "\n")
+    if completed.stderr:
+        print(completed.stderr, end="" if completed.stderr.endswith("\n") else "\n", file=sys.stderr)
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        message = f"command failed ({completed.returncode}): {command[1]}"
+        if detail:
+            message = f"{message}\n{detail}"
+        raise RuntimeError(message)
+    return completed
+
+
+def _subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    # create_pdf.py draws registration marks with matplotlib.
+    env.setdefault("MPLBACKEND", "Agg")
+    root = str(submodule_root())
+    previous = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = root if not previous else root + os.pathsep + previous
+    return env
+
+
+def _require_script(path: Path) -> None:
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"missing {path}. Run `git submodule update --init` in the upscale-proxy checkout."
+        )
+
+
+def _clear_images(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    for path in folder.iterdir():
+        if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:
+            path.unlink()
+
+
+def _image_files(folder: Path) -> list[Path]:
+    if not folder.is_dir():
+        return []
+    return [
+        path
+        for path in sorted(folder.iterdir())
+        if path.is_file() and not path.name.startswith(".") and path.suffix.lower() in IMAGE_SUFFIXES
+    ]
+
+
+def _content_lines(text: str) -> list[str]:
+    lines = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        lines.append(line)
+    return lines
+
+
+def _entry(quantity: int, name: str, set_code: str = "", collector: str = "") -> CardEntry | None:
+    name = name.strip()
+    if quantity < 1 or not name:
+        return None
+    return CardEntry(quantity, name, set_code.strip(), str(collector).strip())
+
+
+def _parse_simple_line(line: str) -> CardEntry | None:
+    return _entry(1, line)
+
+
+def _parse_mtgo_line(line: str) -> CardEntry | None:
+    parts = line.split(" ", 1)
+    if len(parts) != 2 or not parts[0].isdigit():
+        return None
+    return _entry(int(parts[0]), parts[1])
+
+
+def _parse_mtga_line(line: str) -> CardEntry | None:
+    match = _MTGA_RE.match(line)
+    if match:
+        return _entry(int(match.group(1)), match.group(2), match.group(3), match.group(4))
+    fallback = _MTGA_FALLBACK_RE.match(line)
+    if not fallback:
+        return None
+    return _entry(int(fallback.group(1)), fallback.group(2))
+
+
+def _parse_moxfield_line(line: str) -> CardEntry | None:
+    match = _MOXFIELD_RE.match(line)
+    if not match:
+        return None
+    collector = re.sub(r"\s+\*[A-Za-z]\*$", "", match.group(4).strip())
+    return _entry(int(match.group(1)), match.group(2), match.group(3), collector)
+
+
+def _parse_archidekt_line(line: str) -> CardEntry | None:
+    match = _ARCHIDEKT_RE.match(line)
+    if not match:
+        return None
+    return _entry(int(match.group(1)), match.group(2), match.group(3), match.group(4))
+
+
+def _parse_deckstats_line(line: str) -> CardEntry | None:
+    match = _DECKSTATS_RE.match(line)
+    if not match:
+        return None
+    name = re.sub(r"\s*#!.*$", "", match.group(4).strip())
+    return _entry(int(match.group(1)), name, match.group(2) or "", match.group(3) or "")
+
+
+def _parse_scryfall_json(text: str) -> list[CardEntry]:
+    data = json.loads(text)
+    cards: list[CardEntry] = []
+    entries = data.get("entries") or {}
+    if not isinstance(entries, dict):
+        return cards
+    for group in entries.values():
+        if not isinstance(group, list):
+            continue
+        for item in group:
+            if not isinstance(item, dict):
+                continue
+            digest = item.get("card_digest") or {}
+            if not isinstance(digest, dict):
+                continue
+            parsed = _entry(
+                int(item.get("count") or 1),
+                str(digest.get("name") or ""),
+                str(digest.get("set") or ""),
+                str(digest.get("collector_number") or ""),
+            )
+            if parsed is not None:
+                cards.append(parsed)
+    return cards
+
+
+def _parse_dek(text: str) -> list[CardEntry]:
+    root = ET.fromstring(text.strip())
+    cards: list[CardEntry] = []
+    for card in root.iter("Cards"):
+        parsed = _entry(int(card.get("Quantity") or 0), card.get("Name") or "")
+        if parsed is not None:
+            cards.append(parsed)
+    return cards
+
+
+def _parse_mpcfill_xml(text: str) -> list[CardEntry]:
+    root = ET.fromstring(text.strip())
+    fronts = root.find("fronts")
+    if fronts is None:
+        return []
+    cards: list[CardEntry] = []
+    for card in fronts.findall("card"):
+        raw_name = (card.findtext("name") or "").strip()
+        name = raw_name.rsplit(".", 1)[0] if "." in raw_name else raw_name
+        slots = card.findtext("slots") or ""
+        quantity = len([part for part in slots.split(",") if part.strip()]) or 1
+        parsed = _entry(quantity, name)
+        if parsed is not None:
+            cards.append(parsed)
+    return cards
+
+
+def _parse_cubecobra_csv(text: str) -> list[CardEntry]:
+    reader = csv.DictReader(io.StringIO(text))
+    counts: dict[tuple[str, str, str], int] = {}
+    for row in reader:
+        name = (row.get("name") or "").strip()
+        set_code = (row.get("Set") or "").strip()
+        collector = (row.get("Collector Number") or "").strip()
+        if not name:
+            continue
+        key = (name, set_code, collector)
+        counts[key] = counts.get(key, 0) + 1
+    return [CardEntry(quantity, name, set_code, collector) for (name, set_code, collector), quantity in counts.items()]
+
+
+def _read_text(path: Path) -> str:
+    raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    if b"\x00" in raw:
+        raise ValueError(
+            f"{path} looks like UTF-16 without a BOM. Save the deck list as UTF-8."
+        )
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path} is not valid UTF-8. Save the deck list as UTF-8.") from exc

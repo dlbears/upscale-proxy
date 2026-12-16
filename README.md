@@ -15,7 +15,9 @@ python -m pip install -e .
 python -m card_upscaler setup
 ```
 
-Install `".[dev]"` instead when you want pytest.
+Install `".[dev]"` instead when you want pytest. Install `".[deck]"` as well
+for the one-command deck pipeline below. That extra is the subset of
+silhouette-card-maker's dependencies that `fetch.py` and `create_pdf.py` import.
 
 `setup` downloads the Real-ESRGAN ncnn Vulkan binary and the model files into
 the user cache. The first `upscale` does the same download if `setup` has not
@@ -29,6 +31,43 @@ been run. Weights and binaries are not part of this repository.
 
 Both `python -m card_upscaler` and the `card-upscaler` console script call the
 same CLI.
+
+## One command
+
+Check out the submodule, install the deck extra, then fetch, upscale, and
+write the PDF in one step. `--deck` is a local text file or an https URL.
+
+```bash
+git submodule update --init
+python -m pip install -e ".[deck]"
+python -m card_upscaler deck --deck deck.txt --output proxies.pdf
+python -m card_upscaler deck --deck https://www.moxfield.com/decks/example --output proxies.pdf
+```
+
+`plugins/mtg/fetch.py` downloads Scryfall `version=png` (the largest image
+that API publishes) into the submodule's `game/front` and `game/double_sided`.
+Card images already in those two folders are removed first so a previous deck
+does not leak into the PDF. A back image already in `game/back` is left in
+place and used. The upscale step uses `--quality max`: one tile covering
+the card, automatic model selection, no `--fast` and no lighter model.
+`--jobs` defaults to 6. That is the throughput peak measured on this Apple
+M4 Max (12 performance cores, 4 efficiency cores, 40-core GPU, 128 GB
+unified memory) with UltraSharp at quality max on 745×1040 PNGs. Jobs 8, 12,
+and 16 still finish (each process is about 440 MB) and they get slower
+because they share one GPU.
+
+The PDF is `create_pdf.py` with:
+
+```bash
+--paper_size letter --card_size standard --registration 4 --ppi 1200 --borderless
+```
+
+`letter` / `standard` default layout is version 6 (`letter-standard-v6`,
+4 columns by 2 rows). The borderless variant is version 2
+(`letter-standard-borderless-v2`, 3 columns by 3 rows). That template
+exists, so the command passes `--borderless`.
+`--registration 4` draws four corner marks. The script's own default is 3,
+and there is no `--template` flag.
 
 ## Workflow
 
