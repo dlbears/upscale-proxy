@@ -86,8 +86,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Read a local deck list or an https URL, fetch the largest Scryfall "
             "PNGs with silhouette-card-maker plugins/mtg/fetch.py, upscale at "
             "quality max, and write a US Letter PDF. The sheet is letter / "
-            "standard / borderless (template letter-standard-borderless-v2, "
-            "3×3) with 4 registration marks at 1200 DPI."
+            "standard (template letter-standard-v6, 4 columns by 2 rows) "
+            "with 4 registration marks at 1200 DPI."
         ),
     )
     deck.add_argument(

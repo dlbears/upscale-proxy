@@ -10,14 +10,16 @@ preview, and this command does not add one.
 
 The PDF is ``create_pdf.py`` with the flags that select a real layout:
 
-* ``--paper_size letter --card_size standard`` is the letter/standard family.
-  The default variant is version 6, template ``letter-standard-v6``,
-  2 rows by 4 columns.
-* The borderless variant is version 2, template
-  ``letter-standard-borderless-v2``, 3 rows by 3 columns. That cutting
-  template exists, so the PDF passes ``--borderless``.
+* ``--paper_size letter --card_size standard`` without ``--borderless``
+  selects the default variant, version 6, template ``letter-standard-v6``,
+  4 columns by 2 rows. ``layouts.json`` records that as
+  ``layouts.letter.standard.default``.
+* ``--borderless`` would select version 2, template
+  ``letter-standard-borderless-v2``, 3 columns by 3 rows. This command
+  does not pass that flag.
 * Mark count is not a layout version. ``--registration 4`` is
   ``Registration.FOUR`` (four corner marks). The script's default is 3.
+* ``--ppi 1200`` is the print resolution. The script's default is 300.
 """
 
 from __future__ import annotations
@@ -63,8 +65,7 @@ PDF_PAPER_SIZE = "letter"
 PDF_CARD_SIZE = "standard"
 PDF_REGISTRATION = "4"
 PDF_PPI = 1200
-PDF_BORDERLESS = True
-PDF_TEMPLATE = "letter-standard-borderless-v2"
+PDF_TEMPLATE = "letter-standard-v6"
 
 DECK_FORMATS = (
     "archidekt",
@@ -273,8 +274,12 @@ def build_pdf_command(
     double_sided: Path,
     output: Path,
 ) -> list[str]:
-    """Flags for US Letter, the 3×3 borderless template, and 4 registration marks."""
-    command = [
+    """Flags for US Letter, letter-standard-v6 (4×2), and 4 registration marks.
+
+    Omitting ``--borderless`` is what selects the default layout. Passing it
+    would select ``letter-standard-borderless-v2`` (3×3).
+    """
+    return [
         python,
         str(script),
         "--front_dir_path",
@@ -294,9 +299,6 @@ def build_pdf_command(
         "--ppi",
         str(PDF_PPI),
     ]
-    if PDF_BORDERLESS:
-        command.append("--borderless")
-    return command
 
 
 def run_deck(
