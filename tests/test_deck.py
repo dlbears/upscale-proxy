@@ -1,5 +1,6 @@
 """Deck command: argument parsing, deck-list parsing, and fetch/PDF argv."""
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -209,7 +210,7 @@ def test_fetch_command_for_a_file_and_a_url(tmp_path):
     assert url_command[2:] == ["https://www.moxfield.com/decks/abc", "url"]
 
 
-def test_pdf_command_uses_letter_3x3_and_four_registration_marks(tmp_path):
+def test_pdf_command_uses_letter_4x2_and_four_registration_marks(tmp_path):
     command = build_pdf_command(
         sys.executable,
         create_pdf_script(),
@@ -224,11 +225,23 @@ def test_pdf_command_uses_letter_3x3_and_four_registration_marks(tmp_path):
     assert _flag(command, "--card_size") == "standard"
     assert _flag(command, "--registration") == "4"
     assert _flag(command, "--ppi") == "1200"
-    assert "--borderless" in command
+    assert "--borderless" not in command
     assert "--template" not in command
     assert "letter-standard-v6" not in command
-    assert PDF_TEMPLATE == "letter-standard-borderless-v2"
-    assert (REPO / "third_party" / "silhouette-card-maker" / "cutting_templates" / "borderless" / f"{PDF_TEMPLATE}.studio3").is_file()
+    assert PDF_TEMPLATE == "letter-standard-v6"
+
+    submodule = REPO / "third_party" / "silhouette-card-maker"
+    layouts = json.loads((submodule / "assets" / "layouts.json").read_text(encoding="utf-8"))
+    default = layouts["layouts"]["letter"]["standard"]["default"]
+    borderless = layouts["layouts"]["letter"]["standard"]["borderless"]
+    # utilities.template_name omits the default variant, so version 6 is letter-standard-v6.
+    assert default["version"] == 6
+    assert default["num_cols"] == 4
+    assert default["num_rows"] == 2
+    assert borderless["version"] == 2
+    assert borderless["num_cols"] == 3
+    assert borderless["num_rows"] == 3
+    assert (submodule / "cutting_templates" / f"{PDF_TEMPLATE}.studio3").is_file()
 
 
 def test_run_deck_mocks_fetch_upscale_and_pdf(monkeypatch, tmp_path):
@@ -278,8 +291,10 @@ def test_run_deck_mocks_fetch_upscale_and_pdf(monkeypatch, tmp_path):
     assert upscaled[0][2]["jobs"] == DEFAULT_DECK_JOBS
     assert "fast" not in upscaled[0][2].values()
     pdf_command = calls[1][0]
+    assert _flag(pdf_command, "--paper_size") == "letter"
+    assert _flag(pdf_command, "--card_size") == "standard"
     assert _flag(pdf_command, "--registration") == "4"
-    assert "--borderless" in pdf_command
+    assert "--borderless" not in pdf_command
     assert _flag(pdf_command, "--ppi") == "1200"
     assert pdf.is_file()
 

@@ -102,15 +102,16 @@ because they share one GPU.
 The PDF is `create_pdf.py` with:
 
 ```bash
---paper_size letter --card_size standard --registration 4 --ppi 1200 --borderless
+--paper_size letter --card_size standard --registration 4 --ppi 1200
 ```
 
-`letter` / `standard` default layout is version 6 (`letter-standard-v6`,
-4 columns by 2 rows). The borderless variant is version 2
-(`letter-standard-borderless-v2`, 3 columns by 3 rows). That template
-exists, so the command passes `--borderless`.
+Those flags omit `--borderless`, so `create_pdf.py` uses the default
+`letter` / `standard` layout: version 6 (`letter-standard-v6`,
+4 columns by 2 rows). Passing `--borderless` would select version 2
+(`letter-standard-borderless-v2`, 3 columns by 3 rows).
 `--registration 4` draws four corner marks. The script's own default is 3,
-and there is no `--template` flag.
+and there is no `--template` flag. `--ppi` defaults to 300; the deck
+command passes 1200.
 
 ## Workflow
 
