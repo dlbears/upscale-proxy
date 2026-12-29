@@ -343,7 +343,13 @@ def test_cli_passes_prism_and_run_deck_marks_the_pdf_inputs(monkeypatch, tmp_pat
         if "--front_dir_path" in command:
             calls["pdf_front"] = command[command.index("--front_dir_path") + 1]
         if "--output_path" in command:
-            Path(command[command.index("--output_path") + 1]).write_bytes(b"%PDF-1.4\n")
+            output = Path(command[command.index("--output_path") + 1])
+            if "--output_images" in command:
+                output.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (8, 8), FACE).save(output / "page1.png")
+                Image.new("RGB", (8, 8), FACE).save(output / "page2.png")
+            else:
+                output.write_bytes(b"%PDF-1.4\n")
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     def fake_upscale(src, dest, **kwargs):

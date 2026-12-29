@@ -20,6 +20,12 @@ The PDF is ``create_pdf.py`` with the flags that select a real layout:
 * Mark count is not a layout version. ``--registration 4`` is
   ``Registration.FOUR`` (four corner marks). The script's default is 3.
 * ``--ppi 1200`` is the print resolution. The script's default is 300.
+
+``create_pdf.py`` writes a back page after every front page. With no card
+back image those backs are blank unless a double-sided face is on the
+sheet. ``--only_fronts`` cannot be combined with double-sided cards, so a
+mixed deck is rendered to page images and the artless back pages are left
+out of the PDF.
 """
 
 from __future__ import annotations
@@ -66,6 +72,8 @@ PDF_CARD_SIZE = "standard"
 PDF_REGISTRATION = "4"
 PDF_PPI = 1200
 PDF_TEMPLATE = "letter-standard-v6"
+# letter-standard-v6 is 4 columns by 2 rows.
+PDF_CARDS_PER_SHEET = 8
 
 DECK_FORMATS = (
     "archidekt",
@@ -274,6 +282,7 @@ def build_pdf_command(
     double_sided: Path,
     output: Path,
     only_fronts: bool = False,
+    output_images: bool = False,
 ) -> list[str]:
     """Flags for US Letter, letter-standard-v6 (4×2), and 4 registration marks.
 
@@ -282,6 +291,8 @@ def build_pdf_command(
 
     ``only_fronts`` skips the blank back pages ``create_pdf.py`` inserts when
     ``game/back`` has no card-back image. Double-sided cards cannot use it.
+    ``output_images`` writes one PNG per page so artless backs can be dropped
+    before the PDF is assembled.
     """
     command = [
         python,
@@ -305,6 +316,8 @@ def build_pdf_command(
     ]
     if only_fronts:
         command.append("--only_fronts")
+    if output_images:
+        command.append("--output_images")
     return command
 
 
@@ -393,19 +406,15 @@ def run_deck(
             _stage_named_images(front_cache, front_out, current_front)
             _stage_named_images(double_cache, double_out, current_double)
 
-        only_fronts = _pdf_only_fronts(double_out, back_src)
-        pdf_command = build_pdf_command(
-            sys.executable,
+        write_proxy_pdf(
             pdf_py,
             front=front_out,
             back=back_src,
             double_sided=double_out,
             output=output_path,
-            only_fronts=only_fronts,
+            work_dir=work_dir,
+            cwd=root,
         )
-        _run(pdf_command, root)
-        if not output_path.is_file():
-            raise RuntimeError(f"create_pdf.py did not write {output_path}")
         succeeded = True
     finally:
         if cleanup and succeeded:
@@ -697,6 +706,154 @@ def _pdf_only_fronts(double_sided: Path, back: Path) -> bool:
     if _image_files(double_sided):
         return False
     return not _image_files(back)
+
+
+def write_proxy_pdf(
+    script: Path,
+    *,
+    front: Path,
+    back: Path,
+    double_sided: Path,
+    output: Path,
+    work_dir: Path,
+    cwd: Path,
+) -> None:
+    """Write the letter PDF, omitting back pages that have no card art.
+
+    A shared back image fills every back page, so those pages stay. With no
+    back image and no double-sided cards, ``--only_fronts`` skips backs.
+    With double-sided cards, ``create_pdf.py`` still emits a back after every
+    front; backs whose sheet has no double-sided face are left out.
+    """
+    only_fronts = _pdf_only_fronts(double_sided, back)
+    drop_blank_backs = (
+        not only_fronts and bool(_image_files(double_sided)) and not _image_files(back)
+    )
+    if not drop_blank_backs:
+        command = build_pdf_command(
+            sys.executable,
+            script,
+            front=front,
+            back=back,
+            double_sided=double_sided,
+            output=output,
+            only_fronts=only_fronts,
+        )
+        _run(command, cwd)
+        if not output.is_file():
+            raise RuntimeError(f"create_pdf.py did not write {output}")
+        return
+
+    pages_dir = work_dir / "pdf_pages"
+    if pages_dir.exists():
+        shutil.rmtree(pages_dir)
+    pages_dir.mkdir(parents=True)
+    command = build_pdf_command(
+        sys.executable,
+        script,
+        front=front,
+        back=back,
+        double_sided=double_sided,
+        output=pages_dir,
+        output_images=True,
+    )
+    _run(command, cwd)
+    _assemble_pdf_without_blank_backs(pages_dir, front, double_sided, output)
+    if not output.is_file():
+        raise RuntimeError(f"create_pdf.py did not write {output}")
+
+
+def _assemble_pdf_without_blank_backs(
+    pages_dir: Path,
+    front: Path,
+    double_sided: Path,
+    output: Path,
+) -> None:
+    from PIL import Image
+
+    pages = _page_images(pages_dir)
+    keep = _kept_pdf_page_indexes(front, double_sided, page_count=len(pages))
+    if not keep:
+        raise RuntimeError(f"create_pdf.py wrote no page images to {pages_dir}")
+    # Letter pages at 1200 PPI are larger than Pillow's default pixel limit.
+    previous_limit = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = None
+    opened: list[Image.Image] = []
+    try:
+        opened = [Image.open(pages[index]) for index in keep]
+        for image in opened:
+            image.load()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        opened[0].save(
+            output,
+            format="PDF",
+            save_all=True,
+            append_images=opened[1:],
+            resolution=PDF_PPI,
+            quality=100,
+        )
+    finally:
+        for image in opened:
+            image.close()
+        Image.MAX_IMAGE_PIXELS = previous_limit
+
+
+def _page_images(pages_dir: Path) -> list[Path]:
+    pages = []
+    for path in pages_dir.glob("page*.png"):
+        suffix = path.stem[4:]
+        if suffix.isdigit():
+            pages.append((int(suffix), path))
+    pages.sort()
+    return [path for _, path in pages]
+
+
+def _kept_pdf_page_indexes(front: Path, double_sided: Path, *, page_count: int) -> list[int]:
+    """Page indexes to keep from a duplex render: fronts, plus backs with a face."""
+    keep_backs = _sheets_with_double_sided_backs(front, double_sided)
+    expected = 2 * len(keep_backs)
+    if page_count != expected:
+        raise RuntimeError(
+            f"create_pdf.py wrote {page_count} page image(s), expected {expected} "
+            "front and back pages"
+        )
+    kept: list[int] = []
+    for sheet, keep_back in enumerate(keep_backs):
+        kept.append(sheet * 2)
+        if keep_back:
+            kept.append(sheet * 2 + 1)
+    return kept
+
+
+def _sheets_with_double_sided_backs(front: Path, double_sided: Path) -> list[bool]:
+    """Whether each letter sheet's back page contains a double-sided face.
+
+    ``create_pdf.py`` lays out single-sided cards first, then double-sided
+    cards, both in natural sort order, eight cards to a letter sheet.
+    """
+    order = _pdf_card_order(front, double_sided)
+    double_stems = {path.stem for path in _image_files(double_sided)}
+    sheets: list[bool] = []
+    for start in range(0, len(order), PDF_CARDS_PER_SHEET):
+        sheet = order[start : start + PDF_CARDS_PER_SHEET]
+        sheets.append(any(Path(name).stem in double_stems for name in sheet))
+    return sheets
+
+
+def _pdf_card_order(front: Path, double_sided: Path) -> list[str]:
+    double_stems = {path.stem for path in _image_files(double_sided)}
+    fronts = [path.name for path in _image_files(front)]
+    singles = [name for name in fronts if Path(name).stem not in double_stems]
+    doubles = [name for name in fronts if Path(name).stem in double_stems]
+    return _natsorted(singles) + _natsorted(doubles)
+
+
+def _natsorted(names: list[str]) -> list[str]:
+    try:
+        from natsort import natsorted
+    except ImportError:
+        return sorted(names)
+    return list(natsorted(names))
 
 
 def _image_files(folder: Path) -> list[Path]:

@@ -11,6 +11,7 @@ from card_upscaler.cli import main
 from card_upscaler.deck import (
     DEFAULT_DECK_JOBS,
     PDF_TEMPLATE,
+    _kept_pdf_page_indexes,
     build_fetch_command,
     build_pdf_command,
     create_pdf_script,
@@ -370,6 +371,21 @@ def test_reused_work_dir_keeps_cache_and_prints_only_the_supplied_deck(monkeypat
     assert (front / "9OldCard1.png").is_file()
     assert "1Lightning Bolt1.png" not in pdf_fronts[-1]
     assert "9OldCard1.png" not in pdf_fronts[-1]
+
+
+def test_mixed_sheet_keeps_a_back_only_when_it_has_a_double_sided_face(tmp_path):
+    front = tmp_path / "front"
+    double = tmp_path / "double"
+    front.mkdir()
+    double.mkdir()
+    for index in range(1, 9):
+        Image.new("RGB", (4, 4), "red").save(front / f"{index}Single{index}1.png")
+    Image.new("RGB", (4, 4), "blue").save(front / "9Delver of Secrets1.png")
+    Image.new("RGB", (4, 4), "green").save(double / "9Delver of Secrets1.png")
+
+    # Pages are front, back, front, back. Sheet 1 is eight single-sided cards,
+    # so its back has no card art. Sheet 2 holds the double-sided card.
+    assert _kept_pdf_page_indexes(front, double, page_count=4) == [0, 2, 3]
 
 
 def test_run_deck_honors_jobs_override(monkeypatch, tmp_path):

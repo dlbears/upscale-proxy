@@ -94,8 +94,11 @@ cached. The PDF is built from a staging copy of only the cards on the
 supplied deck list, so a later run with a different list does not print the
 earlier cards. A back image already in `game/back` is left in place and used.
 When that folder has no back image and the deck has no double-sided cards,
-the PDF is fronts only (`--only_fronts`); otherwise `create_pdf.py` inserts a
-blank back page after every front page. The upscale step uses `--quality max`:
+the PDF is fronts only (`--only_fronts`). When the deck also has a
+double-sided card, `create_pdf.py` cannot use `--only_fronts` and still
+writes a back page after every front page. Back pages that contain a
+double-sided face stay in the PDF. Back pages with no card art are left
+out. The upscale step uses `--quality max`:
 one tile covering the card, automatic model selection, no `--fast` and no
 lighter model.
 `--jobs` defaults to 6. That is the throughput peak measured on this Apple
@@ -117,7 +120,8 @@ Those flags omit `--borderless`, so `create_pdf.py` uses the default
 `--registration 4` draws four corner marks. The script's own default is 3,
 and there is no `--template` flag. `--ppi` defaults to 300; the deck
 command passes 1200. `--only_fronts` is added when there is no back image
-and no double-sided card, so the PDF does not alternate with blank pages.
+and no double-sided card. A mixed deck keeps each back page that has a
+double-sided face and omits back pages with no card art.
 
 ## Workflow
 

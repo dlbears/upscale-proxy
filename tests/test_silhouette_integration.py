@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from card_upscaler.deck import build_pdf_command, create_pdf_script
+from card_upscaler.deck import build_pdf_command, create_pdf_script, write_proxy_pdf
 from card_upscaler.upscale import CARD_HEIGHT_PX, CARD_WIDTH_PX, upscale_folder
 
 REPO = Path(__file__).resolve().parents[1]
@@ -132,3 +132,31 @@ def test_letter_pdf_without_only_fronts_inserts_a_blank_back_page(tmp_path):
     completed = subprocess.run(command, cwd=str(SUBMODULE), env=env, capture_output=True, text=True)
     assert completed.returncode == 0, completed.stderr
     assert _pdf_page_count(output) == 2
+
+
+def test_mixed_deck_letter_pdf_has_no_blank_back_page(tmp_path):
+    front = tmp_path / "front"
+    back = tmp_path / "back"
+    double = tmp_path / "double"
+    front.mkdir()
+    back.mkdir()
+    double.mkdir()
+    for index in range(1, 9):
+        Image.new("RGB", (745, 1040), (200, 30, 30)).save(front / f"{index}Mountain{index}1.png")
+    Image.new("RGB", (745, 1040), (30, 30, 200)).save(front / "9Delver of Secrets1.png")
+    Image.new("RGB", (745, 1040), (30, 200, 30)).save(double / "9Delver of Secrets1.png")
+    output = tmp_path / "proxies.pdf"
+    write_proxy_pdf(
+        create_pdf_script(),
+        front=front,
+        back=back,
+        double_sided=double,
+        output=output,
+        work_dir=tmp_path / "work",
+        cwd=SUBMODULE,
+    )
+    assert output.is_file()
+    # Eight single-sided cards fill the first letter sheet. That sheet's back
+    # has no card art, so it is omitted. The double-sided card is on the next
+    # sheet, whose back stays. create_pdf.py alone would write four pages.
+    assert _pdf_page_count(output) == 3
