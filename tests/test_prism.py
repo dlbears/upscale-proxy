@@ -331,13 +331,25 @@ def test_cli_passes_prism_and_run_deck_marks_the_pdf_inputs(monkeypatch, tmp_pat
     def fake_subprocess(command, **kwargs):
         if command[1] == str(fetch_py):
             calls["fetch"] += 1
-            Image.new("RGB", (8, 8), FACE).save(front / "1Lightning Bolt1.png")
-            Image.new("RGB", (8, 8), FACE).save(front / "2Island1.png")
-            Image.new("RGB", (8, 8), FACE).save(double / "1Lightning Bolt1.png")
+            names = [
+                line.strip()
+                for line in Path(command[2]).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            for index, name in enumerate(names, start=1):
+                Image.new("RGB", (8, 8), FACE).save(front / f"{index}{name}1.png")
+                if name == "Lightning Bolt":
+                    Image.new("RGB", (8, 8), FACE).save(double / f"{index}{name}1.png")
         if "--front_dir_path" in command:
             calls["pdf_front"] = command[command.index("--front_dir_path") + 1]
         if "--output_path" in command:
-            Path(command[command.index("--output_path") + 1]).write_bytes(b"%PDF-1.4\n")
+            output = Path(command[command.index("--output_path") + 1])
+            if "--output_images" in command:
+                output.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (8, 8), FACE).save(output / "page1.png")
+                Image.new("RGB", (8, 8), FACE).save(output / "page2.png")
+            else:
+                output.write_bytes(b"%PDF-1.4\n")
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     def fake_upscale(src, dest, **kwargs):
@@ -389,7 +401,34 @@ def test_cli_passes_prism_and_run_deck_marks_the_pdf_inputs(monkeypatch, tmp_pat
     deck.write_text("Lightning Bolt\nIsland\nSol Ring\n", encoding="utf-8")
     assert run_deck(str(deck), tmp_path / "proxies.pdf", prism=green, work=work) == 0
     assert calls["fetch"] == 2
-    assert not (front / "sentinel.png").exists()
+    assert (front / "sentinel.png").is_file()
+    assert (work / "source" / "front" / "1Lightning Bolt1.png").is_file()
+    marked_front = work / "marked" / "front"
+    assert (marked_front / "1Lightning Bolt1.png").is_file()
+    Image.new("RGB", (8, 8), "green").save(work / "source" / "front" / "9OldCard1.png")
+    Image.new("RGB", (8, 8), "green").save(front / "9OldCard1.png")
+    smaller = tmp_path / "smaller.txt"
+    smaller.write_text("Lightning Bolt\n", encoding="utf-8")
+    pdf_fronts = []
+
+    original_subprocess = fake_subprocess
+
+    def tracking_subprocess(command, **kwargs):
+        if "--front_dir_path" in command:
+            pdf_front = Path(command[command.index("--front_dir_path") + 1])
+            pdf_fronts.append(sorted(path.name for path in pdf_front.iterdir() if path.suffix.lower() == ".png"))
+        return original_subprocess(command, **kwargs)
+
+    monkeypatch.setattr("card_upscaler.deck.subprocess.run", tracking_subprocess)
+    assert run_deck(str(smaller), tmp_path / "proxies.pdf", prism=green, work=work) == 0
+    assert calls["fetch"] == 3
+    assert pdf_fronts[-1] == ["1Lightning Bolt1.png"]
+    assert (work / "source" / "front" / "2Island1.png").is_file()
+    assert (work / "source" / "front" / "9OldCard1.png").is_file()
+    assert (front / "2Island1.png").is_file()
+    assert (front / "9OldCard1.png").is_file()
+    assert not (marked_front / "2Island1.png").exists()
+    assert not (marked_front / "9OldCard1.png").exists()
 
 
 def path_for(tmp_path: Path) -> Path:
