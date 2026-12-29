@@ -89,10 +89,15 @@ stays outside the cut.
 
 `plugins/mtg/fetch.py` downloads Scryfall `version=png` (the largest image
 that API publishes) into the submodule's `game/front` and `game/double_sided`.
-Card images already in those two folders are removed first so a previous deck
-does not leak into the PDF. A back image already in `game/back` is left in
-place and used. The upscale step uses `--quality max`: one tile covering
-the card, automatic model selection, no `--fast` and no lighter model.
+Images already in those two folders, and upscales already in `--work`, stay
+cached. The PDF is built from a staging copy of only the cards on the
+supplied deck list, so a later run with a different list does not print the
+earlier cards. A back image already in `game/back` is left in place and used.
+When that folder has no back image and the deck has no double-sided cards,
+the PDF is fronts only (`--only_fronts`); otherwise `create_pdf.py` inserts a
+blank back page after every front page. The upscale step uses `--quality max`:
+one tile covering the card, automatic model selection, no `--fast` and no
+lighter model.
 `--jobs` defaults to 6. That is the throughput peak measured on this Apple
 M4 Max (12 performance cores, 4 efficiency cores, 40-core GPU, 128 GB
 unified memory) with UltraSharp at quality max on 745×1040 PNGs. Jobs 8, 12,
@@ -111,7 +116,8 @@ Those flags omit `--borderless`, so `create_pdf.py` uses the default
 (`letter-standard-borderless-v2`, 3 columns by 3 rows).
 `--registration 4` draws four corner marks. The script's own default is 3,
 and there is no `--template` flag. `--ppi` defaults to 300; the deck
-command passes 1200.
+command passes 1200. `--only_fronts` is added when there is no back image
+and no double-sided card, so the PDF does not alternate with blank pages.
 
 ## Workflow
 

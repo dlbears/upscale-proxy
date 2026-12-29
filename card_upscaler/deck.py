@@ -273,13 +273,17 @@ def build_pdf_command(
     back: Path,
     double_sided: Path,
     output: Path,
+    only_fronts: bool = False,
 ) -> list[str]:
     """Flags for US Letter, letter-standard-v6 (4×2), and 4 registration marks.
 
     Omitting ``--borderless`` is what selects the default layout. Passing it
     would select ``letter-standard-borderless-v2`` (3×3).
+
+    ``only_fronts`` skips the blank back pages ``create_pdf.py`` inserts when
+    ``game/back`` has no card-back image. Double-sided cards cannot use it.
     """
-    return [
+    command = [
         python,
         str(script),
         "--front_dir_path",
@@ -299,6 +303,9 @@ def build_pdf_command(
         "--ppi",
         str(PDF_PPI),
     ]
+    if only_fronts:
+        command.append("--only_fronts")
+    return command
 
 
 def run_deck(
@@ -367,22 +374,26 @@ def run_deck(
                 worker_jobs,
             )
         else:
-            _clear_images(front_src)
-            _clear_images(double_src)
-            front_out = work_dir / "front"
-            double_out = work_dir / "double_sided"
-            _fetch_and_upscale(
+            front_cache = work_dir / "front"
+            double_cache = work_dir / "double_sided"
+            current_front, current_double = _fetch_and_upscale(
                 root,
                 fetch_py,
                 source,
                 front_src,
                 double_src,
-                front_out,
-                double_out,
+                front_cache,
+                double_cache,
                 worker_jobs,
-                replace_dest=False,
+                work_dir,
             )
+            # PDF inputs are a staging copy. The upscale cache keeps earlier decks.
+            front_out = work_dir / "pdf" / "front"
+            double_out = work_dir / "pdf" / "double_sided"
+            _stage_named_images(front_cache, front_out, current_front)
+            _stage_named_images(double_cache, double_out, current_double)
 
+        only_fronts = _pdf_only_fronts(double_out, back_src)
         pdf_command = build_pdf_command(
             sys.executable,
             pdf_py,
@@ -390,6 +401,7 @@ def run_deck(
             back=back_src,
             double_sided=double_out,
             output=output_path,
+            only_fronts=only_fronts,
         )
         _run(pdf_command, root)
         if not output_path.is_file():
@@ -449,10 +461,9 @@ def _prism_sheets(
     reused = _source_cache_ready(source_root, stamp)
     if reused:
         print(f"Reusing upscaled sources in {source_front}")
+        current_front, current_double = _cached_deck_images(source_root)
     else:
-        _clear_images(front_src)
-        _clear_images(double_src)
-        _fetch_and_upscale(
+        current_front, current_double = _fetch_and_upscale(
             root,
             fetch_py,
             deck_source,
@@ -461,12 +472,19 @@ def _prism_sheets(
             source_front,
             source_double,
             jobs,
-            replace_dest=True,
+            work_dir,
         )
+        stamp["front"] = current_front
+        stamp["double_sided"] = current_double
         _write_stamp(source_root / "deck.json", stamp)
         print(f"Upscaled sources in {source_front}")
-    painted = paint_directory(source_front, marked_front, prism_file)
-    painted += paint_directory(source_double, marked_double, prism_file)
+    # Paint only this deck. Earlier upscales stay in source/.
+    staged_front = work_dir / "current" / "front"
+    staged_double = work_dir / "current" / "double_sided"
+    _stage_named_images(source_front, staged_front, current_front)
+    _stage_named_images(source_double, staged_double, current_double)
+    painted = paint_directory(staged_front, marked_front, prism_file)
+    painted += paint_directory(staged_double, marked_double, prism_file)
     print(f"Marked images in {marked_front}")
     return marked_front, marked_double, painted, reused
 
@@ -480,38 +498,58 @@ def _fetch_and_upscale(
     front_dest: Path,
     double_dest: Path,
     jobs: int,
-    *,
-    replace_dest: bool,
-) -> None:
-    _run(build_fetch_command(sys.executable, fetch_py, deck_source), root)
-    if not _image_files(front_src):
-        raise RuntimeError(
-            f"fetch wrote no card images to {front_src}. "
-            "The deck list may be private, empty, or in a different format."
-        )
-    if replace_dest:
-        _clear_images(front_dest)
-        _clear_images(double_dest)
-    _upscale_dir(front_src, front_dest, jobs)
-    if _image_files(double_src):
-        _upscale_dir(double_src, double_dest, jobs)
-    else:
-        double_dest.mkdir(parents=True, exist_ok=True)
+    work_dir: Path,
+) -> tuple[list[str], list[str]]:
+    """Fetch this deck, upscale it into the cache, and keep earlier images.
+
+    ``fetch.py`` always writes ``game/front``. Earlier fetches are moved aside
+    first so this run's files are only the supplied deck, then restored so the
+    original-image cache is not deleted. Upscaled extras stay in ``front_dest``.
+    """
+    stash_front = work_dir / "fetch_stash" / "front"
+    stash_double = work_dir / "fetch_stash" / "double_sided"
+    # A previous crash may have left originals in the stash.
+    _restore_images(stash_front, front_src)
+    _restore_images(stash_double, double_src)
+    _stash_images(front_src, stash_front)
+    _stash_images(double_src, stash_double)
+    try:
+        _run(build_fetch_command(sys.executable, fetch_py, deck_source), root)
+        if not _image_files(front_src):
+            raise RuntimeError(
+                f"fetch wrote no card images to {front_src}. "
+                "The deck list may be private, empty, or in a different format."
+            )
+        current_front = [path.name for path in _image_files(front_src)]
+        current_double = [path.name for path in _image_files(double_src)]
+        _upscale_dir(front_src, front_dest, jobs)
+        if current_double:
+            _upscale_dir(double_src, double_dest, jobs)
+        else:
+            double_dest.mkdir(parents=True, exist_ok=True)
+        return current_front, current_double
+    finally:
+        _restore_images(stash_front, front_src)
+        _restore_images(stash_double, double_src)
 
 
-def _deck_stamp(deck_source: DeckSource) -> dict[str, str]:
+def _deck_stamp(deck_source: DeckSource) -> dict[str, object]:
     """Identity of the deck whose upscales are cached.
 
     A local list includes a content hash, so editing the file fetches again.
     A URL is the URL itself.
     """
-    stamp = {"format": deck_source.format, "location": deck_source.location}
+    stamp: dict[str, object] = {"format": deck_source.format, "location": deck_source.location}
     if deck_source.format != "url":
         stamp["sha256"] = hashlib.sha256(Path(deck_source.location).read_bytes()).hexdigest()
     return stamp
 
 
-def _source_cache_ready(source_root: Path, stamp: dict[str, str]) -> bool:
+def _stamp_identity(stamp: dict[str, object]) -> dict[str, object]:
+    return {key: stamp[key] for key in ("format", "location", "sha256") if key in stamp}
+
+
+def _source_cache_ready(source_root: Path, stamp: dict[str, object]) -> bool:
     stamp_path = source_root / "deck.json"
     if not stamp_path.is_file() or not _image_files(source_root / "front"):
         return False
@@ -519,10 +557,42 @@ def _source_cache_ready(source_root: Path, stamp: dict[str, str]) -> bool:
         saved = json.loads(stamp_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return False
-    return saved == stamp
+    if not isinstance(saved, dict) or _stamp_identity(saved) != _stamp_identity(stamp):
+        return False
+    front_names, double_names = _names_from_stamp(saved, source_root)
+    return all((source_root / "front" / name).is_file() for name in front_names) and all(
+        (source_root / "double_sided" / name).is_file() for name in double_names
+    )
 
 
-def _write_stamp(path: Path, stamp: dict[str, str]) -> None:
+def _cached_deck_images(source_root: Path) -> tuple[list[str], list[str]]:
+    stamp_path = source_root / "deck.json"
+    try:
+        saved = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    return _names_from_stamp(saved, source_root)
+
+
+def _names_from_stamp(saved: dict, source_root: Path) -> tuple[list[str], list[str]]:
+    """Filenames that belong to the cached deck.
+
+    Older caches recorded only the deck identity. Those runs cleared the
+    source folders, so every remaining image is part of that deck.
+    """
+    if isinstance(saved.get("front"), list):
+        front = [str(name) for name in saved["front"]]
+        double = [str(name) for name in saved.get("double_sided") or []]
+        return front, double
+    return (
+        [path.name for path in _image_files(source_root / "front")],
+        [path.name for path in _image_files(source_root / "double_sided")],
+    )
+
+
+def _write_stamp(path: Path, stamp: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(stamp, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -586,6 +656,47 @@ def _clear_images(folder: Path) -> None:
     for path in folder.iterdir():
         if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:
             path.unlink()
+
+
+def _stash_images(folder: Path, stash: Path) -> None:
+    """Move cached originals out of a fetch directory without deleting them."""
+    folder.mkdir(parents=True, exist_ok=True)
+    stash.mkdir(parents=True, exist_ok=True)
+    for path in _image_files(folder):
+        target = stash / path.name
+        if target.exists():
+            target.unlink()
+        path.replace(target)
+
+
+def _restore_images(stash: Path, folder: Path) -> None:
+    """Put stashed originals back. A name this fetch wrote stays the new file."""
+    folder.mkdir(parents=True, exist_ok=True)
+    if not stash.is_dir():
+        return
+    for path in _image_files(stash):
+        dest = folder / path.name
+        if dest.exists():
+            path.unlink()
+        else:
+            path.replace(dest)
+
+
+def _stage_named_images(source: Path, dest: Path, names: list[str]) -> None:
+    """Copy this deck's images into a PDF input folder. ``source`` is the cache."""
+    dest.mkdir(parents=True, exist_ok=True)
+    _clear_images(dest)
+    for name in names:
+        src = source / name
+        if src.is_file():
+            shutil.copy2(src, dest / name)
+
+
+def _pdf_only_fronts(double_sided: Path, back: Path) -> bool:
+    """True when every other page would otherwise be a blank card back."""
+    if _image_files(double_sided):
+        return False
+    return not _image_files(back)
 
 
 def _image_files(folder: Path) -> list[Path]:

@@ -226,9 +226,21 @@ def test_pdf_command_uses_letter_4x2_and_four_registration_marks(tmp_path):
     assert _flag(command, "--registration") == "4"
     assert _flag(command, "--ppi") == "1200"
     assert "--borderless" not in command
+    assert "--only_fronts" not in command
     assert "--template" not in command
     assert "letter-standard-v6" not in command
     assert PDF_TEMPLATE == "letter-standard-v6"
+
+    fronts_only = build_pdf_command(
+        sys.executable,
+        create_pdf_script(),
+        front=tmp_path / "front",
+        back=tmp_path / "back",
+        double_sided=tmp_path / "double",
+        output=tmp_path / "proxies.pdf",
+        only_fronts=True,
+    )
+    assert "--only_fronts" in fronts_only
 
     submodule = REPO / "third_party" / "silhouette-card-maker"
     layouts = json.loads((submodule / "assets" / "layouts.json").read_text(encoding="utf-8"))
@@ -281,7 +293,7 @@ def test_run_deck_mocks_fetch_upscale_and_pdf(monkeypatch, tmp_path):
     pdf = tmp_path / "proxies.pdf"
     assert run_deck(str(deck), pdf, work=tmp_path / "work") == 0
 
-    assert not (front / "stale.png").exists()
+    assert (front / "stale.png").is_file()
     assert calls[0][0][1:] == [str(fetch_py), str(deck.resolve()), "simple"]
     assert calls[0][1] == str(root)
     assert upscaled[0][2]["quality"] == "max"
@@ -295,8 +307,69 @@ def test_run_deck_mocks_fetch_upscale_and_pdf(monkeypatch, tmp_path):
     assert _flag(pdf_command, "--card_size") == "standard"
     assert _flag(pdf_command, "--registration") == "4"
     assert "--borderless" not in pdf_command
+    assert "--only_fronts" in pdf_command
     assert _flag(pdf_command, "--ppi") == "1200"
     assert pdf.is_file()
+    pdf_front = Path(_flag(pdf_command, "--front_dir_path"))
+    assert not (pdf_front / "stale.png").exists()
+
+
+def test_reused_work_dir_keeps_cache_and_prints_only_the_supplied_deck(monkeypatch, tmp_path):
+    root = _stub_silhouette(tmp_path)
+    front = root / "game" / "front"
+    Image.new("RGB", (4, 4), "green").save(front / "9OldCard1.png")
+    monkeypatch.setattr("card_upscaler.deck.submodule_root", lambda: root)
+
+    pdf_fronts = []
+
+    def fake_run(command, **kwargs):
+        fetch_py = root / "plugins" / "mtg" / "fetch.py"
+        if command[1] == str(fetch_py):
+            name = Path(command[2]).read_text(encoding="utf-8").strip().splitlines()[0]
+            Image.new("RGB", (8, 8), "blue").save(front / f"1{name}1.png")
+        if "--front_dir_path" in command:
+            pdf_front = Path(command[command.index("--front_dir_path") + 1])
+            pdf_fronts.append(sorted(path.name for path in pdf_front.iterdir() if path.suffix.lower() == ".png"))
+            Path(command[command.index("--output_path") + 1]).write_bytes(b"%PDF-1.4\n")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    def fake_upscale(src, dest, **kwargs):
+        dest = Path(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        written = []
+        for image in Path(src).iterdir():
+            if image.suffix.lower() == ".png":
+                Image.new("RGB", (8, 8), "red").save(dest / image.name)
+                written.append(image.name)
+        return [
+            {"output": str(dest / name), "model": "m", "reason": "t", "skipped": False}
+            for name in written
+        ]
+
+    monkeypatch.setattr("card_upscaler.deck.subprocess.run", fake_run)
+    monkeypatch.setattr("card_upscaler.deck.upscale_folder", fake_upscale)
+
+    work = tmp_path / "work"
+    first = tmp_path / "first.txt"
+    first.write_text("Lightning Bolt\n", encoding="utf-8")
+    second = tmp_path / "second.txt"
+    second.write_text("Counterspell\n", encoding="utf-8")
+
+    assert run_deck(str(first), tmp_path / "first.pdf", work=work) == 0
+    assert pdf_fronts[-1] == ["1Lightning Bolt1.png"]
+    assert (work / "front" / "1Lightning Bolt1.png").is_file()
+    assert (front / "1Lightning Bolt1.png").is_file()
+    assert (front / "9OldCard1.png").is_file()
+
+    assert run_deck(str(second), tmp_path / "second.pdf", work=work) == 0
+    assert pdf_fronts[-1] == ["1Counterspell1.png"]
+    assert (work / "front" / "1Lightning Bolt1.png").is_file()
+    assert (work / "front" / "1Counterspell1.png").is_file()
+    assert (front / "1Lightning Bolt1.png").is_file()
+    assert (front / "1Counterspell1.png").is_file()
+    assert (front / "9OldCard1.png").is_file()
+    assert "1Lightning Bolt1.png" not in pdf_fronts[-1]
+    assert "9OldCard1.png" not in pdf_fronts[-1]
 
 
 def test_run_deck_honors_jobs_override(monkeypatch, tmp_path):
